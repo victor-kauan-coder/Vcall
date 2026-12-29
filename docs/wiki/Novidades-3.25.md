@@ -1,5 +1,14 @@
 # Novidades da 3.25
 
+## 3.25.1: o link público volta a sair
+
+- **Link público em qualquer rede:** o túnel do Cloudflare agora vai por TCP.
+  Antes, em rede que bloqueia UDP, o link aparecia mas não abria, ou nem
+  saía.
+- **Sem link falso:** quando o Cloudflare recusa o pedido, o Vcall não
+  mostra mais o endereço da API como se fosse o link da sala, e diz na hora
+  o que houve.
+
 ## 3.25.0: Tier List
 
 - **Tier List, o jogo novo da prateleira Festa:** escolham um dos 10 temas

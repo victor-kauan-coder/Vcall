@@ -1325,6 +1325,48 @@ server.close();
   ok("encurtador: is.gd com TinyURL de reserva, só o convite do túnel, resposta conferida");
 }
 
+/* Link público: o cloudflared por TCP, sem confundir a API com o link (3.25.1) */
+{
+  const { Tunnel, argsDoTunel, falhaDoTunel, linkDoTunel } = await import("../desktop/tunnel.js");
+  // Por TCP: em rede que bloqueia UDP o QUIC nunca conectava (cloudflared 2026.11.0).
+  assert.deepEqual(argsDoTunel(3000), ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:3000"]);
+  // O endereço da API, que aparece quando o pedido falha, nunca é o link.
+  const apiFalhou = 'ERR failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: lookup api.trycloudflare.com: no such host';
+  assert.equal(linkDoTunel(apiFalhou), null);
+  assert.equal(linkDoTunel(`INF Requesting new quick Tunnel on https://api.trycloudflare.com...\n|  https://rio-azul-casa.trycloudflare.com  |`), "https://rio-azul-casa.trycloudflare.com");
+  assert.match(falhaDoTunel(apiFalhou), /DNS/);
+  assert.match(falhaDoTunel('failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": 429 Too Many Requests'), /muitos pedidos/);
+  assert.equal(falhaDoTunel("INF Requesting new quick Tunnel on trycloudflare.com..."), null);
+
+  // Um cloudflared de mentira, rodado pelo próprio node (funciona no Windows também).
+  const pasta = mkdtempSync(juntar(tmpdir(), "vcall-tunel-"));
+  const falso = (nome, codigo) => {
+    const f = juntar(pasta, `${nome}.mjs`);
+    gravar(f, codigo);
+    return f;
+  };
+  const tunelDe = (script, verificar = async () => true) => new Tunnel(3000, { bin: process.execPath, prefixo: [script], verificar });
+
+  // O pedido falhou: erro na hora, com o motivo (antes: 45 s e o link da API).
+  const t0 = Date.now();
+  const t1 = tunelDe(falso("dns", `process.stderr.write(${JSON.stringify(apiFalhou)} + "\\n"); setInterval(() => {}, 1000);`));
+  await assert.rejects(t1.start(), /DNS/);
+  assert.ok(Date.now() - t0 < 5000, "falha na hora, sem esperar o prazo");
+  assert.equal(t1.state, "erro");
+
+  // A linha da API vem antes, o link de verdade depois: vale o de verdade.
+  const t2 = tunelDe(falso("ok", `process.stderr.write("INF Requesting new quick Tunnel on https://api.trycloudflare.com...\\n"); setTimeout(() => process.stderr.write("|  https://rio-azul-casa.trycloudflare.com  |\\n"), 100); setInterval(() => {}, 1000);`));
+  assert.equal(await t2.start(), "https://rio-azul-casa.trycloudflare.com");
+  assert.equal(t2.state, "pronto");
+  t2.stop();
+
+  // O link chega cortado em dois pedaços de saída.
+  const t3 = tunelDe(falso("partido", `process.stderr.write("|  https://rio-azul-"); setTimeout(() => process.stderr.write("casa.trycloudflare.com  |\\n"), 100); setInterval(() => {}, 1000);`));
+  assert.equal(await t3.start(), "https://rio-azul-casa.trycloudflare.com");
+  t3.stop();
+  ok("link público: túnel por TCP (sem depender de UDP), a API nunca vira o link e a falha aparece na hora");
+}
+
 /* ------------------------------------------------------------------ *
  * Atualizar o AppImage no Linux: antes o arquivo era apagado e salvo com
  * outro nome (o atalho do menu quebrava) e a versão nova abria com a antiga

@@ -52,8 +52,49 @@ const RELEASES = {
 
 const exeName = () => (process.platform === "win32" ? "cloudflared.exe" : "cloudflared");
 
-/** Endereço público impresso pelo cloudflared. */
-const URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+/** Endereços do trycloudflare impressos pelo cloudflared (o do túnel e, às vezes, o da API). */
+const URL_RE = /https:\/\/([a-z0-9-]+)\.trycloudflare\.com/gi;
+
+/**
+ * O link do túnel numa saída do cloudflared, ou null.
+ *
+ * Ignora `api.trycloudflare.com`: é para onde o cloudflared PEDE o túnel, e
+ * ele aparece no log quando o pedido falha ("failed to request quick Tunnel:
+ * Post https://api.trycloudflare.com/tunnel ..."). Antes esse endereço virava
+ * o "link da sala", que nunca abria.
+ */
+export function linkDoTunel(texto) {
+  for (const m of String(texto).matchAll(URL_RE)) {
+    if (m[1].toLowerCase() !== "api") return m[0].toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * O motivo, se a saída diz que o túnel não vai sair (o pedido à API falhou).
+ * Com isso o erro aparece na hora, e não depois de 45 s esperando um link.
+ */
+export function falhaDoTunel(texto) {
+  const m = /failed to (?:request|unmarshal) quick tunnel[^\n]*/i.exec(String(texto));
+  if (!m) return null;
+  const linha = m[0];
+  if (/no such host|lookup|dns/i.test(linha)) return "este computador não achou o Cloudflare (DNS). Confira a internet e tente de novo";
+  if (/429|too many/i.test(linha)) return "o Cloudflare pediu para esperar um pouco antes de abrir outro link (muitos pedidos)";
+  if (/timeout|deadline|i\/o/i.test(linha)) return "o Cloudflare não respondeu (a rede pode estar bloqueando)";
+  return "o Cloudflare recusou o pedido do link";
+}
+
+/**
+ * Os argumentos do cloudflared.
+ *
+ * `--protocol http2`: o túnel vai por TCP (443/7844). O 2026.11.0 forçava
+ * QUIC (UDP) no túnel rápido: em rede que bloqueia UDP (empresa, escola,
+ * alguns roteadores e operadoras) o endereço saía, mas o túnel nunca
+ * conectava, e o Vcall desistia com "o link não respondeu" (3.25.0). Pelo
+ * túnel só passam a página e a sinalização; a mídia vai direto entre as
+ * pessoas, então TCP aqui não custa nada perceptível.
+ */
+export const argsDoTunel = (porta) => ["tunnel", "--no-autoupdate", "--protocol", "http2", "--url", `http://127.0.0.1:${porta}`];
 
 /** Tempo máximo esperando o endereço aparecer. */
 const READY_TIMEOUT_MS = 45_000;
@@ -271,9 +312,18 @@ export class Tunnel extends EventEmitter {
   url = null;
   state = "parado";
 
-  constructor(port) {
+  /**
+   * @param {number} port a porta do servidor local
+   * @param {{ bin?: string, prefixo?: string[], verificar?: (url: string) => Promise<true|string> }} [o]
+   *   `bin`, `prefixo` e `verificar` existem para os testes (um cloudflared
+   *   de mentira, rodado pelo próprio node: `bin` = node, `prefixo` = o script).
+   */
+  constructor(port, { bin = null, prefixo = [], verificar = responde } = {}) {
     super();
     this.port = port;
+    this.bin = bin;
+    this.prefixo = prefixo;
+    this.verificar = verificar;
   }
 
   #set(state, extra = {}) {
@@ -287,7 +337,7 @@ export class Tunnel extends EventEmitter {
     let bin;
     try {
       this.#set("baixando");
-      bin = await ensureCloudflared((p) => this.emit("status", { state: "baixando", progresso: p }));
+      bin = this.bin || (await ensureCloudflared((p) => this.emit("status", { state: "baixando", progresso: p })));
     } catch (err) {
       this.#set("erro", { error: err.message });
       throw err;
@@ -295,16 +345,7 @@ export class Tunnel extends EventEmitter {
 
     this.#set("abrindo");
     return new Promise((resolve, reject) => {
-      const proc = spawn(
-        bin,
-        [
-          "tunnel",
-          "--no-autoupdate",
-          "--url",
-          `http://127.0.0.1:${this.port}`,
-        ],
-        { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-      );
+      const proc = spawn(bin, [...this.prefixo, ...argsDoTunel(this.port)], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       this.proc = proc;
 
       let resolvido = false;
@@ -317,18 +358,33 @@ export class Tunnel extends EventEmitter {
         reject(err);
       }, READY_TIMEOUT_MS);
 
+      // A saída chega em pedaços: uma linha pode vir cortada entre dois.
+      let resto = "";
       const ler = (buf) => {
         const texto = String(buf);
         this.emit("log", texto);
-        const m = URL_RE.exec(texto);
-        if (!m || resolvido) return;
+        if (resolvido) return;
+        const janela = (resto + texto).slice(-4000);
+        resto = janela.slice(-300);
+        const falha = falhaDoTunel(janela);
+        if (falha) {
+          resolvido = true;
+          clearTimeout(prazo);
+          this.stop();
+          const err = new Error(falha);
+          this.#set("erro", { error: err.message });
+          reject(err);
+          return;
+        }
+        const link = linkDoTunel(janela);
+        if (!link) return;
         resolvido = true;
         clearTimeout(prazo);
-        this.url = m[0];
+        this.url = link;
         // "Pronto" só quando o link abre de fora: era o "criei a sala e o
         // link não funciona" — o endereço existia, o túnel ainda não.
         this.#set("verificando");
-        responde(this.url).then((ok) => {
+        this.verificar(this.url).then((ok) => {
           if (this.proc !== proc) return reject(new Error("o túnel foi fechado"));
           if (ok !== true) {
             this.stop();
